@@ -28,6 +28,9 @@ from agk2config import save_config as shared_save_config
 BASE_URL = SHARED_BASE_URL
 VIDEO_PATH = "/v1/videos"
 UPLOAD_PATH = "/v1/media/uploads"
+IMAGE_UPLOAD_PATH = "/v1/uploads/images"
+IMAGE_UPLOAD_LIMIT = 20 * 1024 * 1024
+MEDIA_UPLOAD_LIMIT = 50 * 1024 * 1024
 TERMINAL_STATUSES = {"completed", "failed", "cancelled", "expired"}
 KEY_ENV_NAMES = ("AGK2FASHION_API_KEY",)
 MUSE_DURATIONS = {
@@ -280,20 +283,35 @@ def multipart_request(kind: str, file_path: str, timeout: float = 300.0) -> Any:
     path = Path(file_path).expanduser()
     if not path.is_file():
         raise ClientError(f"找不到本地素材：{path}")
-    if path.stat().st_size > 50 * 1024 * 1024:
-        raise ClientError("单个上传素材不能超过 50 MiB")
+    if kind not in {"image", "audio"}:
+        raise ClientError("上传类型必须是 image 或 audio")
+    is_image = kind == "image"
+    if is_image:
+        limit = IMAGE_UPLOAD_LIMIT
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        upload_path = IMAGE_UPLOAD_PATH
+    else:
+        limit = MEDIA_UPLOAD_LIMIT
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        upload_path = UPLOAD_PATH
+    if path.stat().st_size > limit:
+        raise ClientError(f"单个上传素材不能超过 {limit // (1024 * 1024)} MiB")
     boundary = "----agk2video-" + os.urandom(12).hex()
-    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     filename = path.name.replace("\r", "").replace("\n", "").replace('"', "")
     data = path.read_bytes()
-    parts = [
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\n{kind}\r\n".encode(),
+    parts = []
+    if not is_image:
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\n{kind}\r\n".encode())
+    parts.extend([
         (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
          f"Content-Type: {mime}\r\n\r\n").encode() + data + b"\r\n",
         f"--{boundary}--\r\n".encode(),
-    ]
+    ])
+    body = b"".join(parts)
+    if is_image and len(body) > IMAGE_UPLOAD_LIMIT:
+        raise ClientError("图片上传请求不能超过 20 MiB（含 multipart 表单开销）")
     key = api_key(required=True)
-    req = Request(api_url(UPLOAD_PATH), data=b"".join(parts), method="POST", headers={
+    req = Request(api_url(upload_path), data=body, method="POST", headers={
         "Authorization": f"Bearer {key}", "Accept": "application/json",
         "Content-Type": f"multipart/form-data; boundary={boundary}", "User-Agent": "agk2video/2.0",
     })
