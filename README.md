@@ -146,7 +146,7 @@ python -X utf8 scripts/agk2img.py batch --input jobs.jsonl --out-dir output/cata
 
 | 环节 | 内置默认型号 | 其他可选型号举例 | 单次切换 |
 | --- | --- | --- | --- |
-| 规划 | `gpt-6.3-astra` | `gpt-6.2-sol` | `--llm-model` |
+| 规划 | `gpt-6.2-sol` | `gpt-6.3-astra` | `--llm-model` |
 | 图片 | `gpt-image-flash` | `gpt-image-pro`、`gpt-image-ultra`、`gpt-image-2.6-sunburst` | `--image-model` |
 | 视频 | `muse-video` | `doubao-seedance-2-5`、`magi-2`、`wan3.0-video`、`kling-4.0`、`happywan`、`MiniMax-H3` | `--video-model` |
 
