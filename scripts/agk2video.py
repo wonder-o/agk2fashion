@@ -27,11 +27,20 @@ from agk2config import save_config as shared_save_config
 
 BASE_URL = SHARED_BASE_URL
 VIDEO_PATH = "/v1/videos"
+SEEDANCE_TASK_PATH = "/api/v3/contents/generations/tasks"
 UPLOAD_PATH = "/v1/media/uploads"
 IMAGE_UPLOAD_PATH = "/v1/uploads/images"
 IMAGE_UPLOAD_LIMIT = 20 * 1024 * 1024
 MEDIA_UPLOAD_LIMIT = 50 * 1024 * 1024
-TERMINAL_STATUSES = {"completed", "failed", "cancelled", "expired"}
+TERMINAL_STATUSES = {"completed", "succeeded", "failed", "cancelled", "expired"}
+SUCCESS_STATUSES = {"completed", "succeeded"}
+SEEDANCE_ARK_MODELS = frozenset({
+    "doubao-seedance-2-0-fast",
+    "doubao-seedance-2-0",
+    "doubao-seedance-2-0-mini",
+    "doubao-seedance-2-5-flash",
+    "doubao-seedance-2-5",
+})
 KEY_ENV_NAMES = ("AGK2FASHION_API_KEY",)
 MUSE_DURATIONS = {
     "muse-video": 10,
@@ -88,7 +97,9 @@ SUPPORTED_MODELS = tuple(MUSE_DURATIONS) + tuple(VIDEO_SPECS)
 VIDEO_FIELDS = {"model", "prompt", "duration", "resolution", "ratio", "images"}
 REFERENCES = {"videos", "audios"}
 SD_FIELDS = REFERENCES | {"generate_audio", "watermark", "return_last_frame", "web_search",
-                          "camera_fixed", "seed", "omni_reference_task_type", "output_format"}
+                          "camera_fixed", "seed", "omni_reference_task_type", "output_format",
+                          "callback_url", "execution_expires_after", "service_tier",
+                          "priority", "safety_identifier", "tools", "content"}
 FAMILY_FIELDS = {
     "sd20": SD_FIELDS,
     "sd25": SD_FIELDS | {"draft", "draft_task_id"},
@@ -136,8 +147,8 @@ def save_config(data: Dict[str, Any]) -> Path:
 def configured_model() -> Optional[str]:
     data = load_config()
     value = str(data.get("video_model") or (data.get("current_model") if os.environ.get("AGK2VIDEO_CONFIG") else "") or "").strip()
-    # Do not send a model saved by the pre-v1 client or an unknown model to the
-    # new /v1/videos API.
+    # Do not send a model saved by the pre-v1 client or an unknown model to a
+    # video endpoint.
     return value if value in SUPPORTED_MODELS else None
 
 
@@ -232,8 +243,22 @@ def checked_task_id(task_id: str) -> str:
     return value
 
 
-def task_path(task_id: str, content: bool = False) -> str:
-    return f"{VIDEO_PATH}/{checked_task_id(task_id)}" + ("/content" if content else "")
+def is_seedance_ark_model(model: Any) -> bool:
+    return isinstance(model, str) and model in SEEDANCE_ARK_MODELS
+
+
+def video_create_path(model: Any) -> str:
+    return SEEDANCE_TASK_PATH if is_seedance_ark_model(model) else VIDEO_PATH
+
+
+def task_path(task_id: str, content: bool = False, model: Optional[str] = None) -> str:
+    checked = checked_task_id(task_id)
+    # cgt-* is the task ID shape returned by the documented Ark endpoint. The
+    # explicit model argument is preferred when callers have it available.
+    ark = is_seedance_ark_model(model) or (model is None and checked.startswith("cgt-"))
+    base = SEEDANCE_TASK_PATH if ark else VIDEO_PATH
+    suffix = "/content" if content and not ark else ""
+    return f"{base}/{checked}{suffix}"
 
 
 def request(method: str, path: str, payload: Any = None, timeout: float = 60.0,
@@ -264,7 +289,8 @@ def request_bytes(path: str, timeout: float = 300.0) -> bytes:
     # Signed result URLs are public. Only authenticate the legacy gateway route,
     # and never forward that key to a redirected download host.
     direct = is_http_url(path)
-    if not direct and not path.startswith(VIDEO_PATH + "/"):
+    if not direct and not (path.startswith(VIDEO_PATH + "/") or
+                           path.startswith(SEEDANCE_TASK_PATH + "/")):
         raise ClientError("下载地址必须是 HTTP(S) URL 或视频任务路径")
     req = Request(path if direct else api_url(path), headers={"User-Agent": "agk2video/2.0"})
     if not direct:
@@ -342,6 +368,16 @@ def is_http_url(value: Any) -> bool:
         return parsed.scheme in ("http", "https") and bool(parsed.hostname)
     except ValueError:
         return False
+
+
+def is_seedance_media_url(value: Any) -> bool:
+    if not isinstance(value, str) or not value or any(char.isspace() for char in value):
+        return False
+    if is_http_url(value) or value.startswith("asset://"):
+        return True
+    if value.startswith(("data:image/", "data:audio/")):
+        return "," in value
+    return False
 
 
 def is_base64(value: str) -> bool:
@@ -447,8 +483,9 @@ def validate_video_media(payload: Dict[str, Any], spec: VideoSpec) -> set[str]:
                     raise ClientError(f"{label} 仅支持 url 和 role（或 type）")
                 url = item.get("url")
                 role = item.get("role", item.get("type", role))
-            if not is_http_url(url):
-                raise ClientError(f"{label} 需要公网 HTTP(S) URL")
+            valid_url = is_seedance_media_url(url) if spec.family in ("sd20", "sd25") else is_http_url(url)
+            if not valid_url:
+                raise ClientError(f"{label} 需要公网 HTTP(S) URL、asset:// 素材 ID 或支持的 Data URL")
             if spec.family == "magi" and urlsplit(url).scheme != "https":
                 raise ClientError(f"magi-2 的 {label} 需要 HTTPS 直链")
             if not isinstance(role, str) or role not in allowed:
@@ -498,14 +535,49 @@ def validate_video_payload(payload: Dict[str, Any], spec: VideoSpec) -> None:
         raise ClientError("negative_prompt 必须是字符串")
     if "camera_control" in payload and not isinstance(payload["camera_control"], dict):
         raise ClientError("camera_control 必须是 JSON 对象")
-    formats = ("mp4",) if family == "sd20" else ("mp4", "mov")
+    if family == "sd20" and "output_format" in payload:
+        raise ClientError(f"{model} 不支持 output_format")
+    if model == "doubao-seedance-2-5-flash" and payload.get("output_format") == "mov":
+        raise ClientError(f"{model} 不支持 output_format=mov")
+    formats = ("mp4", "mov") if model == "doubao-seedance-2-5" else ("mp4",)
     if payload.get("output_format", "mp4") not in formats:
         raise ClientError(f"{model} 的 output_format 可选 {', '.join(formats)}")
 
+    if "execution_expires_after" in payload:
+        expires = payload["execution_expires_after"]
+        if type(expires) is not int or not 3600 <= expires <= 259200:
+            raise ClientError("execution_expires_after 必须是 3600 到 259200 之间的整数秒")
+    if "priority" in payload:
+        priority = payload["priority"]
+        if model not in {"doubao-seedance-2-0"} or type(priority) is not int or not 0 <= priority <= 9:
+            raise ClientError(f"{model} 不支持该 priority，或 priority 不在 0 到 9 范围内")
+    if "service_tier" in payload:
+        if model not in {"doubao-seedance-2-5", "doubao-seedance-2-5-flash"} or \
+                payload["service_tier"] not in {"default", "flex"}:
+            raise ClientError(f"{model} 不支持 service_tier={payload['service_tier']}")
+    if "safety_identifier" in payload:
+        value = payload["safety_identifier"]
+        if not isinstance(value, str) or len(value) > 64 or not value.isascii():
+            raise ClientError("safety_identifier 必须是长度不超过 64 的英文字符串")
+    if "tools" in payload:
+        if model not in {"doubao-seedance-2-0"} or not isinstance(payload["tools"], list):
+            raise ClientError(f"{model} 不支持 tools")
+        for tool in payload["tools"]:
+            if not isinstance(tool, dict) or tool.get("type") != "web_search":
+                raise ClientError("tools 目前只支持 {\"type\": \"web_search\"}")
+    if payload.get("web_search") and model != "doubao-seedance-2-0":
+        raise ClientError(f"{model} 不支持 web_search")
+
     roles = validate_video_media(payload, spec)
     prompt = payload.get("prompt")
+    direct_content = family in ("sd20", "sd25") and "content" in payload
+    if direct_content and (not isinstance(payload["content"], list) or not payload["content"]):
+        raise ClientError("content 必须是非空 JSON 数组")
+    if direct_content:
+        roles.update(item.get("role") for item in payload["content"]
+                     if isinstance(item, dict) and isinstance(item.get("role"), str))
     optional = "draft_task_id" in payload or (family == "happy" and roles)
-    if not optional or "prompt" in payload:
+    if not direct_content and (not optional or "prompt" in payload):
         if not isinstance(prompt, str) or not prompt.strip():
             raise ClientError("请求需要非空 prompt")
         limit = {"kling": 2000, "magi": 15000}.get(family)
@@ -556,6 +628,65 @@ def validate_payload(payload: Dict[str, Any]) -> None:
     if not isinstance(prompt, str) or not prompt.strip():
         raise ClientError("请求需要非空 prompt")
     validate_muse_payload(payload)
+
+
+def _seedance_content_item(kind: str, url: Any, role: str) -> Dict[str, Any]:
+    if kind == "image":
+        return {"type": "image_url", "image_url": {"url": url}, "role": role}
+    if kind == "video":
+        return {"type": "video_url", "video_url": {"url": url}, "role": "reference_video"}
+    if kind == "audio":
+        return {"type": "audio_url", "audio_url": {"url": url}, "role": "reference_audio"}
+    raise ClientError(f"不支持的 Seedance 素材类型：{kind}")
+
+
+def _seedance_url_and_role(item: Any, default_role: str) -> tuple[Any, str]:
+    if isinstance(item, dict):
+        url = item.get("url")
+        role = item.get("role", item.get("type", default_role))
+    else:
+        url, role = item, default_role
+    return url, role
+
+
+def to_seedance_ark_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Translate the client's logical video payload to the Ark content API."""
+    model = payload.get("model")
+    if not is_seedance_ark_model(model):
+        return payload
+    if "content" in payload:
+        return payload
+    content: list[Dict[str, Any]] = []
+    prompt = payload.get("prompt")
+    if isinstance(prompt, str) and prompt.strip():
+        content.append({"type": "text", "text": prompt})
+
+    images = payload.get("images") or []
+    defaults = default_image_roles(payload, VIDEO_SPECS[model].family, len(images))
+    for index, item in enumerate(images):
+        url, role = _seedance_url_and_role(item, defaults[index])
+        content.append(_seedance_content_item("image", url, role))
+    for item in payload.get("videos") or []:
+        url, role = _seedance_url_and_role(item, "reference_video")
+        if role != "reference_video":
+            raise ClientError("videos 的 role 必须是 reference_video")
+        content.append(_seedance_content_item("video", url, role))
+    for item in payload.get("audios") or []:
+        url, role = _seedance_url_and_role(item, "reference_audio")
+        if role != "reference_audio":
+            raise ClientError("audios 的 role 必须是 reference_audio")
+        content.append(_seedance_content_item("audio", url, role))
+    if payload.get("draft_task_id"):
+        content.append({"type": "draft_task", "draft_task": {"id": payload["draft_task_id"]}})
+    if not content:
+        raise ClientError("Seedance 请求的 content 不能为空")
+
+    result = {key: value for key, value in payload.items()
+              if key not in {"prompt", "images", "videos", "audios", "draft_task_id", "web_search"}}
+    if payload.get("web_search"):
+        result["tools"] = [{"type": "web_search"}]
+    result["content"] = content
+    return result
 
 
 def validate_model_name(model: str) -> str:
@@ -657,7 +788,7 @@ def build_create_payload(args: argparse.Namespace) -> Dict[str, Any]:
     if muse:
         payload.setdefault("seconds", str(MUSE_DURATIONS[model]))
     validate_payload(payload)
-    return payload
+    return to_seedance_ark_payload(payload) if is_seedance_ark_model(model) else payload
 
 
 def task_id_from(value: Any) -> Optional[str]:
@@ -669,12 +800,12 @@ def task_id_from(value: Any) -> Optional[str]:
 
 
 def wait_for_task(task_id: str, poll_interval: float, wait_timeout: float,
-                  request_timeout: float) -> Dict[str, Any]:
+                  request_timeout: float, model: Optional[str] = None) -> Dict[str, Any]:
     if poll_interval < 0 or wait_timeout < 0:
         raise ClientError("轮询间隔和等待超时不能为负数")
     deadline = time.monotonic() + wait_timeout
     while True:
-        result = request("GET", task_path(task_id), timeout=request_timeout)
+        result = request("GET", task_path(task_id, model=model), timeout=request_timeout)
         if not isinstance(result, dict):
             raise ClientError("任务查询返回的 JSON 不是对象")
         status = str(result.get("status") or "").lower()
@@ -686,22 +817,26 @@ def wait_for_task(task_id: str, poll_interval: float, wait_timeout: float,
         time.sleep(poll_interval)
 
 
-def finish_task(result: Dict[str, Any], task_id: str, args: argparse.Namespace) -> Dict[str, Any]:
+def finish_task(result: Dict[str, Any], task_id: str, args: argparse.Namespace,
+                model: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(result, dict):
         raise ClientError("任务查询返回的 JSON 不是对象")
     status = str(result.get("status") or "").lower()
-    if not args.download or status in TERMINAL_STATUSES - {"completed"}:
+    if not args.download or status not in SUCCESS_STATUSES:
         return result
-    if status != "completed":
+    if status not in SUCCESS_STATUSES:
         raise ClientError(f"任务未完成，当前状态为 {status}")
     path = Path(args.download).expanduser()
     if path.exists() and not args.overwrite:
         raise ClientError(f"输出文件已存在：{path}，如需覆盖请传 --overwrite")
-    data = result.get("data")
-    url = data[0].get("url") if isinstance(data, list) and data and isinstance(data[0], dict) else None
+    content = result.get("content")
+    url = content.get("video_url") if isinstance(content, dict) else None
+    if not url:
+        data = result.get("data")
+        url = data[0].get("url") if isinstance(data, list) and data and isinstance(data[0], dict) else None
     if url is not None and not is_http_url(url):
         raise ClientError("任务返回的 data[0].url 必须是 HTTP(S) URL")
-    source = url or task_path(task_id, content=True)
+    source = url or task_path(task_id, content=True, model=model)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(request_bytes(source, timeout=args.timeout))
     result["downloaded_video"] = str(path)
@@ -757,6 +892,7 @@ def cmd_model(args: argparse.Namespace) -> Any:
 def cmd_doctor(args: argparse.Namespace) -> Any:
     configured = bool(api_key(required=False))
     result = {"base_url": BASE_URL, "video_endpoint": api_url(VIDEO_PATH),
+              "seedance_endpoint": api_url(SEEDANCE_TASK_PATH),
               "api_key_configured": configured, "config_file": str(config_path()),
               "effective_model": effective_model()}
     if args.check:
@@ -764,7 +900,7 @@ def cmd_doctor(args: argparse.Namespace) -> Any:
             raise ClientError("doctor --check 需要先配置 API key")
         if args.task_id:
             result["check"] = "ok"
-            result["response"] = request("GET", task_path(args.task_id), timeout=args.timeout)
+            result["response"] = request("GET", task_path(args.task_id, model=args.model), timeout=args.timeout)
         else:
             result["check"] = "skipped"
             result["reason"] = "文档未提供任务列表或健康检查接口；可用 --task-id 查询已知任务验证鉴权"
@@ -773,28 +909,34 @@ def cmd_doctor(args: argparse.Namespace) -> Any:
 
 def cmd_create(args: argparse.Namespace) -> Any:
     payload = build_create_payload(args)
+    model = payload.get("model")
+    path = video_create_path(model)
     if args.dry_run:
-        return {"method": "POST", "url": api_url(VIDEO_PATH), "body": payload}
-    created = request("POST", VIDEO_PATH, payload=payload, timeout=args.timeout)
+        return {"method": "POST", "url": api_url(path), "body": payload}
+    created = request("POST", path, payload=payload, timeout=args.timeout)
     task_id = task_id_from(created)
     if not (args.wait or args.download):
         return created
     if isinstance(created, dict) and str(created.get("status")).lower() in TERMINAL_STATUSES:
-        return finish_task(created, task_id or "", args)
+        return finish_task(created, task_id or "", args, model=model)
     if not task_id:
         raise ClientError("创建响应没有返回 id 或 task_id，无法轮询")
-    result = wait_for_task(task_id, args.poll_interval, args.wait_timeout, args.timeout)
-    return finish_task(result, task_id, args)
+    result = wait_for_task(task_id, args.poll_interval, args.wait_timeout, args.timeout, model=model)
+    return finish_task(result, task_id, args, model=model)
 
 
 def cmd_get(args: argparse.Namespace) -> Any:
-    result = request("GET", task_path(args.task_id), timeout=args.timeout)
-    return finish_task(result, args.task_id, args)
+    result = request("GET", task_path(args.task_id, model=args.model), timeout=args.timeout)
+    return finish_task(result, args.task_id, args, model=args.model)
 
 
 def cmd_wait(args: argparse.Namespace) -> Any:
-    result = wait_for_task(args.task_id, args.poll_interval, args.wait_timeout, args.timeout)
-    return finish_task(result, args.task_id, args)
+    result = wait_for_task(args.task_id, args.poll_interval, args.wait_timeout, args.timeout, model=args.model)
+    return finish_task(result, args.task_id, args, model=args.model)
+
+
+def cmd_delete(args: argparse.Namespace) -> Any:
+    return request("DELETE", task_path(args.task_id, model=args.model), timeout=args.timeout)
 
 
 def cmd_upload(args: argparse.Namespace) -> Any:
@@ -831,6 +973,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("doctor", help="检查本地配置；可查询已知任务验证鉴权")
     p.add_argument("--check", action="store_true")
     p.add_argument("--task-id")
+    p.add_argument("--model", help="任务所属模型，用于选择视频 API")
     add_common(p)
     p = sub.add_parser("create", help="创建视频任务，使用 model 查看支持的型号")
     p.add_argument("--model", help=f"模型 ID，默认 {DEFAULT_MODEL}")
@@ -868,15 +1011,21 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p)
     p = sub.add_parser("get", help="查询单个任务")
     p.add_argument("task_id")
+    p.add_argument("--model", help="任务所属模型，用于选择视频 API")
     p.add_argument("--download")
     p.add_argument("--overwrite", action="store_true")
     add_common(p)
     p = sub.add_parser("wait", help="轮询任务直到终态")
     p.add_argument("task_id")
+    p.add_argument("--model", help="任务所属模型，用于选择视频 API")
     p.add_argument("--poll-interval", type=float, default=5.0)
     p.add_argument("--wait-timeout", type=float, default=30 * 60)
     p.add_argument("--download")
     p.add_argument("--overwrite", action="store_true")
+    add_common(p)
+    p = sub.add_parser("delete", help="取消排队任务或删除终态任务记录")
+    p.add_argument("task_id")
+    p.add_argument("--model", help="任务所属模型，用于选择视频 API")
     add_common(p)
     p = sub.add_parser("upload", help="上传本地参考图或音频")
     p.add_argument("kind", choices=("image", "audio"))
@@ -887,7 +1036,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def dispatch(args: argparse.Namespace) -> Any:
     commands = {"configure": cmd_configure, "model": cmd_model, "doctor": cmd_doctor,
-                "create": cmd_create, "get": cmd_get, "wait": cmd_wait, "upload": cmd_upload}
+                "create": cmd_create, "get": cmd_get, "wait": cmd_wait, "delete": cmd_delete,
+                "upload": cmd_upload}
     try:
         return commands[args.command](args)
     except KeyError as exc:
@@ -901,7 +1051,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         result = dispatch(args)
         emit(result, getattr(args, "pretty", False), getattr(args, "output", None))
         if args.command in ("create", "get", "wait") and isinstance(result, dict):
-            if str(result.get("status")).lower() in TERMINAL_STATUSES - {"completed"}:
+            if str(result.get("status")).lower() in TERMINAL_STATUSES - SUCCESS_STATUSES:
                 return 1
         return 0
     except APIError as exc:

@@ -113,7 +113,8 @@ def generate_video(args, prompt):
     if not url:
         raise ValueError("上传结果没有可用图片 URL，已保留生成图，尚未提交视频。")
     options, body = video_request(args, prompt, url)
-    result = agk2video.request("POST", agk2video.VIDEO_PATH, payload=body, timeout=options.timeout)
+    result = agk2video.request("POST", agk2video.video_create_path(body.get("model")),
+                               payload=body, timeout=options.timeout)
     task_id = agk2video.task_id_from(result)
     status = str(result.get("status", "")).lower() if isinstance(result, dict) else ""
     if task_id:
@@ -123,12 +124,14 @@ def generate_video(args, prompt):
     if status not in agk2video.TERMINAL_STATUSES:
         if not task_id:
             raise ValueError("视频创建响应缺少任务 ID，提交结果未知，请核对后再操作。")
-        result = agk2video.wait_for_task(task_id, options.poll_interval, options.wait_timeout, options.timeout)
-    if str(result.get("status")).lower() != "completed":
+        result = agk2video.wait_for_task(task_id, options.poll_interval, options.wait_timeout,
+                                         options.timeout, model=body.get("model"))
+    if str(result.get("status")).lower() not in agk2video.SUCCESS_STATUSES:
         raise ValueError(f"视频任务 {result.get('status')} {agk2video.extract_error_message(result)}")
-    if not task_id and not result.get("data"):
+    if not task_id and not (result.get("data") or
+                            (isinstance(result.get("content"), dict) and result["content"].get("video_url"))):
         raise ValueError("视频响应缺少下载链接和任务 ID。")
-    saved = agk2video.finish_task(result, task_id or "", options)
+    saved = agk2video.finish_task(result, task_id or "", options, model=body.get("model"))
     return {"task_id": task_id, "video": saved["downloaded_video"], "model": body["model"]}
 
 

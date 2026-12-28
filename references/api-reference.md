@@ -1,6 +1,6 @@
 # Aigokey 视频 API 参考
 
-固定网关 `https://llm.aigokey.com`，请求使用 `Authorization: Bearer <API_KEY>`。创建用 `POST /v1/videos` 和 `Content-Type: application/json`。所有模型都传原始 `model` ID，不拼日期后缀，不切换供应商。可用权限取决于平台和 API key 分组。
+固定网关 `https://llm.aigokey.com`，请求使用 `Authorization: Bearer <API_KEY>`。除五个 Seedance 型号外，视频请求使用 `POST /v1/videos`。`doubao-seedance-2-0-fast`、`doubao-seedance-2-0`、`doubao-seedance-2-0-mini`、`doubao-seedance-2-5-flash` 和 `doubao-seedance-2-5` 使用火山方舟任务接口 `POST /api/v3/contents/generations/tasks`。所有模型都传原始 `model` ID，不拼日期后缀，不切换供应商。可用权限取决于平台和 API key 分组。
 
 ## 使用 duration 的视频模型
 
@@ -25,7 +25,7 @@
 
 ### 素材及角色
 
-- 使用服务端可下载的公网 HTTP(S) URL，Magi 仅限 HTTPS。`--image-url`、`--video-url`、`--audio-url` 可重复；复杂数组可用 `--images-json`、`--videos-json`、`--audios-json` 或 `--body-file`。不把本地路径、Base64、Data URL 传入这些新模型。客户端不下载参考素材检查可访问性或时长。
+- 使用服务端可下载的公网 HTTP(S) URL，Magi 仅限 HTTPS。`--image-url`、`--video-url`、`--audio-url` 可重复；复杂数组可用 `--images-json`、`--videos-json`、`--audios-json` 或 `--body-file`。Seedance 任务还接受文档规定的 `asset://` 素材 ID 和图片、音频 Data URL。客户端不下载参考素材检查可访问性或时长。
 - `images` 的元素可以是 URL 或 `{"url":"https://example.com/a.png","role":"reference_image"}`，可用 `type` 代替 `role`。`--first-frame`、`--last-frame`、`--reference-image` 显式生成 `first_frame`、`last_frame`、`reference_image` 对象。需要一两张参考图而非首尾帧时，优先使用 `--reference-image`。
 - 普通 URL 单图默认为首帧。豆包、WAN、MiniMax、Kling 的双图按首尾帧处理；Magi 与 HappyWan 双图默认参考图。三张及以上按参考图处理，Kling 多图能力需实测。HappyWan 有视频、音频或非 `auto` 任务时单图也按参考图处理。
 - `videos` 和 `audios` 分别对应 `reference_video`、`reference_audio`。豆包的 CLI 会将裸视频、音频 URL 包装为角色对象。WAN、MiniMax、HappyWan 不允许首尾帧与参考素材混用。豆包 2.0、WAN、MiniMax 不允许只用音频作参考。
@@ -33,15 +33,19 @@
 
 ### 豆包 Seedance
 
-支持 `generate_audio`、`watermark`、`return_last_frame`、`web_search`、`camera_fixed`、`seed`。2.0 系列只输出 MP4；2.5 支持 `output_format=mp4|mov`，首帧或首尾帧用 `ratio=adaptive`，可以仅参考音频。Flash 仅有独立分辨率说明，其余规则沿用 2.5，实际能力以平台为准。
+这五个型号使用火山方舟任务接口。创建请求的路径是 `/api/v3/contents/generations/tasks`，查询路径是 `/api/v3/contents/generations/tasks/{id}`。请求体使用 `content` 数组，文本元素为 `{"type":"text","text":"..."}`，图片元素为 `{"type":"image_url","image_url":{"url":"..."},"role":"first_frame|last_frame|reference_image"}`，视频和音频元素分别使用 `video_url`、`audio_url` 及 `reference_video`、`reference_audio` 角色。客户端会把原有 CLI 参数转换成这种请求体，因此调用者仍可使用 `--prompt`、`--image-url`、`--video-url` 和 `--audio-url`。
+
+顶层仍可传 `resolution`、`ratio`、`duration`、`generate_audio`、`watermark`、`return_last_frame`、`callback_url`、`execution_expires_after` 等字段。2.0 仅支持在线服务，`priority` 与 `tools=[{"type":"web_search"}]` 只对 `doubao-seedance-2-0` 开放。2.5 支持 `service_tier`，标准版支持 `output_format=mp4|mov`。2.0 系列只输出 MP4，Flash 不支持 MOV。首帧或首尾帧用 `ratio=adaptive`，可以仅参考音频。实际能力以平台为准。
 
 `--reference-task-type` 或 `--omni-reference-task-type` 写入 `omni_reference_task_type`。`auto` 由平台判断；`edit`、`extend` 需要参考视频及 `ratio=adaptive`，编辑另需 `duration=-1`，缺省时客户端自动补齐。提示词应明确说明修改或延长意图。
 
 ```json
 {
   "model": "doubao-seedance-2-5",
-  "prompt": "延续原镜头，帆船驶入远处的海湾。",
-  "videos": [{"url": "https://example.com/clip.mp4", "role": "reference_video"}],
+  "content": [
+    {"type": "text", "text": "延续原镜头，帆船驶入远处的海湾。"},
+    {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}, "role": "reference_video"}
+  ],
   "omni_reference_task_type": "extend",
   "ratio": "adaptive", "duration": 8, "output_format": "mov"
 }
@@ -67,8 +71,8 @@
 
 ## 上传、查询与下载
 
-图片参考素材使用 `POST /v1/uploads/images`。请求使用 Bearer API Key 和 multipart 的 `file` 字段，不再发送 `kind`。服务端只接受 PNG、JPEG、WebP、GIF，整个请求不超过 20 MiB。成功响应是包含 `url`、`filename`、`content_type` 和 `size` 的 JSON 对象，后续请求应读取 `url`，不要依赖返回 URL 的域名、对象 Key 或 query 参数格式。音频仍使用 `POST /v1/media/uploads`，multipart 字段为 `kind=audio` 与 `file`，单文件不超过 50 MiB。本地视频不支持上传。`GET /v1/videos/{task_id}` 查询，默认每 5 秒一次。`pending`、`queued`、`in_progress` 不是终态。`failed` 即使 HTTP 200 也算失败，保留原 JSON 和 `error`，CLI 返回非零。超时后使用原 ID 查询，不自动重新提交。
+图片参考素材使用 `POST /v1/uploads/images`。请求使用 Bearer API Key 和 multipart 的 `file` 字段，不再发送 `kind`。服务端只接受 PNG、JPEG、WebP、GIF，整个请求不超过 20 MiB。成功响应是包含 `url`、`filename`、`content_type` 和 `size` 的 JSON 对象，后续请求应读取 `url`，不要依赖返回 URL 的域名、对象 Key 或 query 参数格式。音频仍使用 `POST /v1/media/uploads`，multipart 字段为 `kind=audio` 与 `file`，单文件不超过 50 MiB。本地视频不支持上传。旧协议使用 `GET /v1/videos/{task_id}`，Seedance 使用 `GET /api/v3/contents/generations/tasks/{task_id}`。旧协议的成功状态是 `completed`，Seedance 的成功状态是 `succeeded`。轮询默认每 5 秒一次，失败、取消和超时均返回非零。超时后使用原 ID 查询，不自动重新提交。
 
 图片上传可能返回 `401`（API Key 缺失或无效）、`503`（用户参考图片存储未启用或配置不完整）、`400`（缺少 `file` 或文件为空）、`413`（请求或文件超过 20 MiB）、`415`（图片格式不受支持）或 `502`（对象存储写入或 URL 生成失败）。
 
-`completed` 后优先从 `data[0].url` 下载，不携带 API key。缺少直链时兼容旧任务的 `GET /v1/videos/{task_id}/content`，仅向网关发送 Bearer 鉴权。HappyWan 附件未给出响应样例，需按实际返回确认。`--download` 保存视频本身，尾帧链接和 `usage` 等信息保留在响应 JSON 中。
+旧协议完成后优先从 `data[0].url` 下载，Seedance 成功后从 `content.video_url` 下载。产物直链不携带 API key。旧任务缺少直链时兼容 `GET /v1/videos/{task_id}/content`。`--download` 保存视频本身，尾帧链接和 `usage` 等信息保留在响应 JSON 中。

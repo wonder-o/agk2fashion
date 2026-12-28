@@ -124,9 +124,12 @@ class PipelineTests(unittest.TestCase):
         self.generate.assert_not_called()
         self.assertEqual(self.edit.call_args.args[3], files)
         self.assertEqual(self.edit.call_args.args[2]["prompt"], "图二为场景，图一为主体")
+        self.assertEqual(self.video.call_args_list[0].args[:2],
+                         ("POST", "/api/v3/contents/generations/tasks"))
         body = self.video.call_args_list[0].kwargs["payload"]
-        self.assertEqual(body["prompt"], "转身，90°横移")
-        self.assertEqual(body["images"], [{"url": IMAGE_URL, "role": "reference_image"}])
+        self.assertEqual(body["content"][0], {"type": "text", "text": "转身，90°横移"})
+        self.assertEqual(body["content"][1], {"type": "image_url", "image_url": {"url": IMAGE_URL},
+                                               "role": "reference_image"})
         self.assertEqual(body["duration"], 6)
         self.assertEqual(body["resolution"], "1080p")
 
